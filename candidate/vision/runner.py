@@ -60,12 +60,41 @@ def frames(source, file_mode, directory_fps):
         capture.release()
 
 
+class ManualGrounder:
+    """Supply a user-selected box once, on the selected webcam frame."""
+
+    def __init__(self):
+        self.selection = None
+
+    def select(self, frame, timestamp):
+        x, y, width, height = cv2.selectROI("Select target and press Enter", frame, False, False)
+        cv2.destroyWindow("Select target and press Enter")
+        if width == 0 or height == 0:
+            return False
+        rows, columns = frame.shape[:2]
+        self.selection = timestamp, [x / columns, y / rows,
+                                     (x + width) / columns, (y + height) / rows]
+        return True
+
+    def tracker(self):
+        return SegmenterTracker(self, refresh_ms=None, retry_ms=None,
+                                missed_frame_grace_ms=350, recover_selected=True)
+
+    def locate(self, frame, description, timestamp):
+        if self.selection is not None and self.selection[0] == timestamp:
+            return self.selection[1]
+        return None
+
+
 def run(source, file_mode, prompt, grounder, output_dir, preview=False, directory_fps=30):
     output_dir.mkdir(parents=True, exist_ok=True)
-    tracker = SegmenterTracker(grounder)
+    manual = isinstance(grounder, ManualGrounder)
+    tracker = grounder.tracker() if manual else SegmenterTracker(grounder)
+    window = "ATLAS webcam - S: select target | Q: quit" if manual else "ATLAS vision"
     writer = None
     start = time.perf_counter()
     latencies = []
+    selection_pause_ms = 0.0
     cv2.setNumThreads(1)
     frame_source = frames(source, file_mode, directory_fps)
     try:
@@ -78,6 +107,19 @@ def run(source, file_mode, prompt, grounder, output_dir, preview=False, director
                     if remaining > 0:
                         time.sleep(remaining)
                 frame_start = time.perf_counter()
+                timestamp -= selection_pause_ms
+                if manual and grounder.selection is None:
+                    cv2.imshow(window, frame)
+                    key = cv2.waitKey(1) & 0xff
+                    if key in (27, ord("q")):
+                        break
+                    if key != ord("s"):
+                        continue
+                    selection_start = time.perf_counter()
+                    selected = grounder.select(frame, timestamp)
+                    selection_pause_ms += (time.perf_counter() - selection_start) * 1000
+                    if not selected:
+                        continue
                 result = tracker.process_frame(frame, timestamp, prompt)
                 overlay = annotate(frame, result)
                 if writer is None:
@@ -88,12 +130,18 @@ def run(source, file_mode, prompt, grounder, output_dir, preview=False, director
                         raise RuntimeError("Could not create annotated MP4")
                 writer.write(overlay)
                 result.pop("mask")
+                result["frame_idx"] = len(latencies)
                 tracks.write(json.dumps(result, allow_nan=False) + "\n")
                 latencies.append((time.perf_counter() - frame_start) * 1000)
                 if preview:
-                    cv2.imshow("ATLAS vision", overlay)
-                    if cv2.waitKey(1) & 0xff in (27, ord("q")):
+                    cv2.imshow(window, overlay)
+                    key = cv2.waitKey(1) & 0xff
+                    if key in (27, ord("q")):
                         break
+                    if manual and key == ord("s"):
+                        tracker.close()
+                        grounder = ManualGrounder()
+                        tracker = grounder.tracker()
     finally:
         frame_source.close()
         tracker.close()
@@ -101,7 +149,7 @@ def run(source, file_mode, prompt, grounder, output_dir, preview=False, director
             writer.release()
         if preview:
             cv2.destroyAllWindows()
-    if not latencies:
+    if not latencies and not manual:
         raise ValueError("Input yielded no frames")
     return latencies
 
@@ -111,20 +159,32 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--video")
     source.add_argument("--live")
-    parser.add_argument("--prompt", required=True)
+    parser.add_argument("--prompt")
+    parser.add_argument("--select-roi", action="store_true",
+                        help="Offline webcam demo with a manually selected target")
     parser.add_argument("--mock", type=Path, help="Offline keyframe bounding boxes in JSON")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--directory-fps", type=float, default=30)
-    parser.add_argument("--out", type=Path, default=Path(__file__).with_name("out"))
+    parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
+    if args.select_roi and (args.live is None or args.mock is not None):
+        parser.error("--select-roi requires --live and cannot be combined with --mock")
+    if not args.select_roi and not args.prompt:
+        parser.error("--prompt is required for semantic grounding or mock replay")
     if not np.isfinite(args.directory_fps) or args.directory_fps <= 0:
         parser.error("--directory-fps must be positive")
     try:
-        grounder = VisionGrounder(args.mock)
+        grounder = ManualGrounder() if args.select_roi else VisionGrounder(args.mock)
     except KeyError as exc:
         parser.error(f"Set {exc.args[0]} in the environment or .env, or pass --mock")
-    latencies = run(args.video or args.live, args.video is not None, args.prompt,
-                    grounder, args.out, args.preview, args.directory_fps)
+    output = args.out or Path(__file__).with_name("out")
+    if args.select_roi and args.out is None:
+        output = output / "webcam-demo"
+    latencies = run(args.video or args.live, args.video is not None, args.prompt or "selected object",
+                    grounder, output, args.preview or args.select_roi, args.directory_fps)
+    if not latencies:
+        print("Preview closed before recording a target.")
+        return
     print(f"Frames: {len(latencies)}, mean processing: {np.mean(latencies):.2f} ms, "
           f"p95: {np.percentile(latencies, 95):.2f} ms (excludes capture and replay pacing)")
 

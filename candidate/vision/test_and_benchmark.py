@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from grounder import VisionGrounder
-from runner import run
+from runner import ManualGrounder, run
 from segmenter_tracker import geometry, SegmenterTracker
 
 
@@ -99,9 +99,36 @@ def verify_nonblocking():
         tracker.close()
 
 
+def verify_manual_tracking():
+    grounder = ManualGrounder()
+    grounder.selection = (0, [0.23, 0.29, 0.40, 0.46])
+    tracker = grounder.tracker()
+    try:
+        for index in range(180):
+            frame = np.full((HEIGHT, WIDTH, 3), (64, 64, 64), np.uint8)
+            visible = index not in (60, 61) and not 90 <= index < 130
+            cv2.rectangle(frame, (510, 300), (533, 320), (12, 215, 235), -1)
+            if visible:
+                x = 150 + index if index < 130 else 310 + index - 130
+                cv2.rectangle(frame, (x, 142), (x + 100, 215), (12, 215, 235), -1)
+            result = tracker.process_frame(frame, index * 1000 / 30, PROMPT)
+            if index == 0:
+                # Synchronize setup outside the per-frame path for a deterministic test.
+                tracker.pending.result(timeout=5)
+            else:
+                assert (result["area_px"] > 0) == (visible and index != 130), (index, result["status"])
+                if index == 131:
+                    assert result["status"] == "REACQUIRING", result
+        assert result["status"] == "TRACKING"
+        assert tracker.last_request == 0
+    finally:
+        tracker.close()
+
+
 def main():
     geometry_test()
     verify_nonblocking()
+    verify_manual_tracking()
     video, mock = fixture()
     out = ROOT / "out"
     latencies = run(str(video), True, PROMPT, VisionGrounder(mock), out)

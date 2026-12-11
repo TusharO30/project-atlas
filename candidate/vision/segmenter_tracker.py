@@ -75,11 +75,14 @@ def seed_appearance(grounder, frame, description, timestamp):
 
 
 class SegmenterTracker:
-    def __init__(self, grounder, refresh_ms=4000, retry_ms=250, max_seed_age_ms=6000):
+    def __init__(self, grounder, refresh_ms=4000, retry_ms=250, max_seed_age_ms=6000,
+                 missed_frame_grace_ms=0, recover_selected=False):
         self.grounder = grounder
         self.refresh_ms = refresh_ms
         self.retry_ms = retry_ms
         self.max_seed_age_ms = max_seed_age_ms
+        self.missed_frame_grace_ms = missed_frame_grace_ms
+        self.recover_selected = recover_selected
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.description = None
@@ -96,6 +99,8 @@ class SegmenterTracker:
         self.velocity = np.zeros(2)
         self.was_lost = False
         self.status = "REACQUIRING"
+        self.recovery_reference = None
+        self.recovery_candidate = None
 
     def close(self):
         self.worker.shutdown(wait=False, cancel_futures=True)
@@ -213,6 +218,33 @@ class SegmenterTracker:
             empty[y0:y1, x0:x1] = (labels == best_label).astype(np.uint8)
         return empty
 
+    def _recover_selected(self, frame):
+        palette, expected_area, aspect = self.recovery_reference
+        mask = clean(palette[color_bins(frame)].astype(np.uint8))
+        count, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
+        matches = []
+        for label in range(1, count):
+            x, y, width, height, area = stats[label]
+            if not 0.55 <= area / expected_area <= 1.8:
+                continue
+            if not 0.65 <= width / height / aspect <= 1.55:
+                continue
+            if x == 0 or y == 0 or x + width == mask.shape[1] or y + height == mask.shape[0]:
+                continue
+            matches.append(label)
+        if len(matches) != 1:
+            self.recovery_candidate = None
+            return None
+        label = matches[0]
+        center = centers[label]
+        previous, self.recovery_candidate = self.recovery_candidate, center
+        if previous is None or np.linalg.norm(center - previous) > max(20, math.sqrt(expected_area) * 0.5):
+            return None
+        self.recovery_candidate = None
+        self.appearance = palette, center, expected_area
+        return (labels == label).astype(np.uint8)
+
+
     def process_frame(self, frame, timestamp, description):
         """Process a BGR frame. Timestamp and all reported time fields use milliseconds."""
         start = time.perf_counter()
@@ -223,6 +255,10 @@ class SegmenterTracker:
         self._poll(timestamp, signature)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         mask = self._mask(frame, gray, timestamp)
+        if self.appearance is None and self.recover_selected and self.recovery_reference is not None:
+            recovered = self._recover_selected(frame)
+            if recovered is not None:
+                mask = recovered
         result = geometry(mask)
         displacement = velocity = None
         center = result["centroid_px"]
@@ -240,12 +276,18 @@ class SegmenterTracker:
             self.previous_gray, self.previous_mask = gray, mask
             palette, _, area = self.appearance
             self.appearance = palette, np.asarray(center), 0.9 * area + 0.1 * result["area_px"]
+            if self.recover_selected and self.recovery_reference is None:
+                _, _, width, height = result["bbox"]
+                self.recovery_reference = palette, result["area_px"], width / height
         elif self.appearance is not None:
             self.status = "LOST"
             self.was_lost = True
-            self._clear_motion()
+            if self.previous is None or timestamp - self.previous[1] > self.missed_frame_grace_ms:
+                self._clear_motion()
         interval = self.refresh_ms if self.appearance is not None else self.retry_ms
-        if self.pending is None and timestamp - self.last_request >= interval:
+        request_due = self.last_request == -math.inf or (
+            interval is not None and timestamp - self.last_request >= interval)
+        if self.pending is None and request_due:
             self.last_request = self.request_time = timestamp
             self.request_signature = signature
             self.pending = self.worker.submit(seed_appearance, self.grounder, frame.copy(), description, timestamp)

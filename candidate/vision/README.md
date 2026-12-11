@@ -28,3 +28,12 @@ For the evaluator demo, copy `.env.example` to `.env` in this directory and popu
 Output defaults to `out/tracks.jsonl` and `out/annotated.mp4`. The callback result also includes the binary NumPy mask. Bounding boxes use `[x, y, width, height]`, principal axes use degrees in image coordinates modulo 180, and velocity is pixels per second for consecutive detections.
 
 The single background worker grounds a keyframe and seeds a foreground palette with GrabCut. The frame loop segments within a window around the last accepted centroid, applies morphology, and rejects components with implausible displacement or area. The worker refreshes periodically and requests new grounding after a lost track. A low-contrast object, a similarly colored nearby distractor, or motion faster than the local search window can break tracking until semantic grounding recovers it. The fixture verifies the offline path. Live accuracy and latency depend on the supplied model and footage.
+
+
+## Offline webcam demo
+
+```powershell
+.\.venv\Scripts\python.exe runner.py --live 0 --select-roi
+```
+
+Press S, drag a box around the target, and press Enter. Use a distinctive object such as a yellow box against a contrasting background. The tracker reports LOST when the object disappears and searches for a unique color, size, and shape match when it returns. Press S to select a different object or Q to finish. The recording and measurements are saved locally under out/webcam-demo/.
