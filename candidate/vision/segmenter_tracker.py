@@ -91,6 +91,9 @@ class SegmenterTracker:
         self.last_sync = None
         self.appearance = None
         self.previous = None
+        self.previous_gray = None
+        self.previous_mask = None
+        self.velocity = np.zeros(2)
         self.was_lost = False
         self.status = "REACQUIRING"
 
@@ -109,7 +112,7 @@ class SegmenterTracker:
         if self.request_signature != signature or timestamp - self.request_time > self.max_seed_age_ms:
             return
         if seed is None:
-            self.appearance = self.previous = None
+            self._clear_motion()
             self.was_lost = True
             self.status = "LOST"
             return
@@ -124,18 +127,62 @@ class SegmenterTracker:
         self.appearance = seed
         self.last_sync = self.request_time
 
-    def _mask(self, frame):
+    def _clear_motion(self):
+        self.appearance = self.previous = None
+        self.previous_gray = self.previous_mask = None
+        self.velocity = np.zeros(2)
+
+    def _predict(self, gray, timestamp, center, radius):
+        if self.previous is None:
+            return center
+        delta_ms = min(100, max(0, timestamp - self.previous[1]))
+        motion = self.velocity * delta_ms / 1000
+        h, w = gray.shape
+        x, y = (int(value) for value in center)
+        margin = math.ceil(radius * 1.2)
+        roi = np.s_[max(0, y - margin):min(h, y + margin),
+                    max(0, x - margin):min(w, x + margin)]
+        old_gray, new_gray = self.previous_gray[roi], gray[roi]
+        features = cv2.goodFeaturesToTrack(
+            old_gray, 24, 0.01, 4, mask=self.previous_mask[roi])
+        if features is not None and len(features) >= 4:
+            forward, status, _ = cv2.calcOpticalFlowPyrLK(
+                old_gray, new_gray, features, None, winSize=(17, 17), maxLevel=2)
+            if forward is not None:
+                backward, back_status, _ = cv2.calcOpticalFlowPyrLK(
+                    new_gray, old_gray, forward, None, winSize=(17, 17), maxLevel=2)
+                if backward is not None:
+                    residual = np.linalg.norm((backward - features).reshape(-1, 2), axis=1)
+                    valid = status.ravel().astype(bool) & back_status.ravel().astype(bool) & (residual < 2)
+                    if np.count_nonzero(valid) >= 4:
+                        deltas = (forward - features).reshape(-1, 2)[valid]
+                        flow = np.median(deltas, axis=0)
+                        if np.median(np.linalg.norm(deltas - flow, axis=1)) < 3:
+                            motion = 0.65 * flow + 0.35 * motion
+        magnitude = np.linalg.norm(motion)
+        return center + motion * min(1, radius * 0.55 / max(magnitude, 1e-6))
+
+    def _mask(self, frame, gray, timestamp):
         empty = np.zeros(frame.shape[:2], np.uint8)
         if self.appearance is None:
             return empty
         palette, center, expected_area = self.appearance
         radius = max(30, math.sqrt(expected_area) * 1.5)
+        center = self._predict(gray, timestamp, center, radius)
         h, w = empty.shape
         x0, y0 = max(0, int(center[0] - radius)), max(0, int(center[1] - radius))
         x1, y1 = min(w, math.ceil(center[0] + radius)), min(h, math.ceil(center[1] + radius))
         crop = frame[y0:y1, x0:x1]
         mask = clean(palette[color_bins(crop)].astype(np.uint8))
         count, labels, stats, centers = cv2.connectedComponentsWithStats(mask)
+        predicted_mask = None
+        predicted_area = 0
+        if self.previous_mask is not None:
+            dx, dy = center - self.previous[0]
+            predicted_mask = cv2.warpAffine(
+                self.previous_mask, np.float32([[1, 0, dx - x0], [0, 1, dy - y0]]),
+                (x1 - x0, y1 - y0), flags=cv2.INTER_NEAREST)
+            predicted_area = np.count_nonzero(predicted_mask)
         best_label, best_score = 0, math.inf
         for label in range(1, count):
             area = stats[label, cv2.CC_STAT_AREA]
@@ -153,6 +200,13 @@ class SegmenterTracker:
             if touches_search_edge:
                 continue
             score = distance / radius + abs(math.log(ratio))
+            if predicted_mask is not None:
+                overlap = np.count_nonzero(predicted_mask & (labels == label))
+                union = area + predicted_area - overlap
+                iou = overlap / union
+                if iou < 0.18:
+                    continue
+                score += 1.5 * (1 - iou)
             if score < best_score:
                 best_label, best_score = label, score
         if best_label:
@@ -167,7 +221,8 @@ class SegmenterTracker:
             self._reset()
             self.description = signature
         self._poll(timestamp, signature)
-        mask = self._mask(frame)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        mask = self._mask(frame, gray, timestamp)
         result = geometry(mask)
         displacement = velocity = None
         center = result["centroid_px"]
@@ -177,16 +232,18 @@ class SegmenterTracker:
                 displacement = (np.asarray(center) - previous_center).tolist()
                 if timestamp > previous_time:
                     velocity = [value * 1000 / (timestamp - previous_time) for value in displacement]
+                    self.velocity = 0.6 * np.asarray(velocity) + 0.4 * self.velocity
             self.status = "REACQUIRING" if self.was_lost and self.previous is None else "TRACKING"
             if self.status == "TRACKING":
                 self.was_lost = False
             self.previous = np.asarray(center), timestamp
+            self.previous_gray, self.previous_mask = gray, mask
             palette, _, area = self.appearance
             self.appearance = palette, np.asarray(center), 0.9 * area + 0.1 * result["area_px"]
         elif self.appearance is not None:
             self.status = "LOST"
             self.was_lost = True
-            self.appearance = self.previous = None
+            self._clear_motion()
         interval = self.refresh_ms if self.appearance is not None else self.retry_ms
         if self.pending is None and timestamp - self.last_request >= interval:
             self.last_request = self.request_time = timestamp

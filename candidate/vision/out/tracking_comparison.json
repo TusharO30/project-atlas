@@ -1,0 +1,16 @@
+{
+  "against": "9a334c5",
+  "frames": 126,
+  "before": {
+    "mean_visible_mask_iou": 0.4653,
+    "false_positive_absence_frames": 24,
+    "reacquisition_ms": null,
+    "p95_processing_ms": 3.1
+  },
+  "after": {
+    "mean_visible_mask_iou": 0.986,
+    "false_positive_absence_frames": 0,
+    "reacquisition_ms": 66.7,
+    "p95_processing_ms": 5.27
+  }
+}

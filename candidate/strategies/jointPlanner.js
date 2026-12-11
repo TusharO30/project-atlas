@@ -62,34 +62,54 @@ export function planRoute(tools, env, start, target) {
   }
 
   const toGoal = joints => Math.min(...goals.map(goal => computeJointMoveDuration(joints, goal, 1)));
-  const reachable = nodes.filter(via => clear(start, via));
-  const finishable = nodes.flatMap(via => {
-    const goal = [...goals].sort((a, b) => moveTime(via, a) - moveTime(via, b))
-      .find(goal => clear(via, goal));
-    return goal ? [{ via, goal, cost: moveTime(via, goal) }] : [];
-  });
-  const entrySet = new Set(reachable);
+  const waypoints = nodes.map(joints => {
+    const exits = goals.map(goal => ({ goal, cost: moveTime(joints, goal) }))
+      .sort((a, b) => a.cost - b.cost);
+    const entryCost = moveTime(start, joints);
+    return { joints, entryCost, exits, bound: entryCost + exits[0].cost };
+  }).sort((a, b) => a.bound - b.bound);
+
+  const entries = new Map();
+  const exits = new Map();
+  function canEnter(waypoint) {
+    if (!entries.has(waypoint)) entries.set(waypoint, clear(start, waypoint.joints));
+    return entries.get(waypoint);
+  }
+  function findExit(waypoint) {
+    if (!exits.has(waypoint)) {
+      exits.set(waypoint, waypoint.exits.find(({ goal }) => clear(waypoint.joints, goal)));
+    }
+    return exits.get(waypoint);
+  }
+
   let best = null;
   let bestCost = Infinity;
-  for (const { via, goal, cost } of finishable) {
-    const total = moveTime(start, via) + cost;
-    if (entrySet.has(via) && total < bestCost) {
-      best = [via, goal];
-      bestCost = total;
+  for (const via of waypoints) {
+    if (via.bound >= bestCost) break;
+    if (!canEnter(via)) continue;
+    const exit = findExit(via);
+    if (exit && via.entryCost + exit.cost < bestCost) {
+      best = [via.joints, exit.goal];
+      bestCost = via.entryCost + exit.cost;
     }
   }
-  // A second waypoint can pay for itself when it avoids an expensive branch flip.
-  const alternatives = [];
-  for (const entry of reachable) {
-    const entryCost = moveTime(start, entry);
-    for (const { via, goal, cost } of finishable) {
-      const total = entryCost + moveTime(entry, via) + cost;
-      if (via !== entry && total < bestCost) alternatives.push({ entry, via, goal, total });
+
+  // The synchronized duration is subadditive in joint deltas. A two-waypoint
+  // route costs at least the corresponding one-waypoint bound plus one dispatch.
+  // Check swept edges only after the timing lower bound beats the incumbent.
+  for (const entry of waypoints) {
+    if (entry.bound + 0.15 >= bestCost) break;
+    if (!canEnter(entry)) continue;
+    for (const via of waypoints) {
+      if (via.bound + 0.15 >= bestCost) break;
+      if (entry === via) continue;
+      const prefix = entry.entryCost + moveTime(entry.joints, via.joints);
+      if (prefix + via.exits[0].cost >= bestCost) continue;
+      const exit = findExit(via);
+      if (!exit || prefix + exit.cost >= bestCost || !clear(entry.joints, via.joints)) continue;
+      best = [entry.joints, via.joints, exit.goal];
+      bestCost = prefix + exit.cost;
     }
-  }
-  alternatives.sort((a, b) => a.total - b.total);
-  for (const { entry, via, goal } of alternatives) {
-    if (clear(entry, via)) return [entry, via, goal];
   }
   if (best) return best;
 
